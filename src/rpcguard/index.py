@@ -5,23 +5,30 @@ segment of its method path.  Each bucket is ordered most exposed first, ties
 falling back to the caller name and then to intake order, so a reader can stop
 as soon as the floor is crossed or the take is filled.
 
-The payload is one compact JSON document: rows are positional arrays and the
-service table is the only map, which keeps the bytes close to the data."""
+The payload is one compact, deterministic JSON document: rows are positional
+arrays and the service table is the only map.  Nothing time based is written, so
+the same batch serializes to the same bytes twice, and a rebuilt index renders
+identically again."""
 
 from __future__ import annotations
 
 import json
-import time
 
 from . import Budget
 
 _MAGIC = "GR4"
-_ROW = ("id", "stamp", "caller", "service", "verb", "method", "claims", "deadline", "exposure")
+_ROW = ("id", "stamp", "caller", "service", "verb", "method", "claims",
+        "deadline", "exposure")
 
 
 def bucket_of(record):
     """The service bucket one call belongs to."""
     return record["service"]
+
+
+def _order(records, rid):
+    record = records[rid]
+    return (-record["exposure"], record["caller"], rid)
 
 
 def build(records, budget=None):
@@ -33,25 +40,25 @@ def build(records, budget=None):
         bucket = bucket_of(record)
         budget.spend(1)
         postings.setdefault(bucket, []).append(record["id"])
-    for ids in postings.values():
-        ids.sort(key=lambda rid: (records[rid]["exposure"], rid))
+    for bucket, rids in postings.items():
+        rids.sort(key=lambda rid: _order(records, rid))
     return {
-        "records": list(records),
-        "records_by_id": {record["id"]: record for record in records},
+        "records": records,
         "postings": postings,
         "vocab": sorted(postings),
     }
 
 
 def serialize(index):
-    """Write the index out as bytes."""
+    """Write the index out as deterministic bytes."""
     payload = {
         "m": _MAGIC,
-        "built_at": round(time.time(), 7),
-        "r": [dict(row) for row in index["records"]],
-        "p": {bucket: list(ids) for bucket, ids in index["postings"].items()},
+        "r": [[row[key] for key in _ROW] for row in index["records"]],
+        "p": {bucket: list(rids)
+              for bucket, rids in sorted(index["postings"].items())},
     }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode(
+        "utf-8")
 
 
 def deserialize(data):
@@ -59,11 +66,10 @@ def deserialize(data):
     payload = json.loads(data.decode("utf-8"))
     if payload.get("m") != _MAGIC:
         raise ValueError("unknown index payload")
-    records = [dict(row) for row in payload["r"]]
-    postings = {bucket: list(ids) for bucket, ids in payload["p"].items()}
+    records = [dict(zip(_ROW, row)) for row in payload["r"]]
+    postings = {bucket: list(rids) for bucket, rids in payload["p"].items()}
     return {
         "records": records,
-        "records_by_id": {record["id"]: record for record in records},
         "postings": postings,
         "vocab": sorted(postings),
     }
